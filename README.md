@@ -14,3 +14,15 @@ An AI assistant that triages security alerts: explains what happened, maps to MI
 | ![before](before.png) | ![after](after.png) |
 
 **Next:** Connect Splunk alerts to the model.
+
+
+### Day 2 (Dec 9, 2026)
+**Did:** Pulled real Windows Security logs from my homelab domain controller (AD-DC01) in Splunk. Investigated 126 failed logons (Event 4625) and found they were local (::1 / 127.0.0.1, Logon Types 2 and 7), not a network attack. Tested my AI on this real alert.
+
+**Learned:** On real data, the model failed badly: it made up a MITRE ID (T1070), rated it High, and recommended blocking ::1 and isolating the domain controller. I added a reference sheet (Event IDs, Logon Types, MITRE IDs, severity and safety rules) to the Modelfile. Result: it now correctly identifies local activity, rates it Medium, checks for a 4624 after the failures, and requires human approval for risky actions. It still picks the wrong MITRE ID (T1078 instead of T1110) even when told not to, so rule-based decisions should be done in code, not by the LLM.
+
+| Before (v1) | After (v2.1) |
+|---|---|
+| ![before](day2-before.png) | ![after](day2-after.png) |
+
+**Next:** Python script that pulls alerts from Splunk, decides severity and MITRE in code, and uses the AI to explain.
