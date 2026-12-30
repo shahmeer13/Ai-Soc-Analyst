@@ -1,6 +1,6 @@
 # AI SOC Analyst
 
-An AI assistant that triages security alerts the way a Tier 1 SOC analyst would. It pulls failed-logon alerts from Splunk, decides severity and MITRE ATT&CK technique with rules, uses a local LLM to explain what happened, and sends a color-coded alert to my phone through Discord.
+An AI assistant that triages security alerts the way a Tier 1 SOC analyst would. It pulls security events from Splunk, runs detections for failed logons and Kerberoasting, decides severity, MITRE ATT&CK technique and the response playbook with rules, uses a local LLM to explain what happened in plain English, and sends a color-coded alert to my phone through Discord.
 
 Everything runs locally on my laptop (Llama 3.2 3B via Ollama), so no log data leaves the machine.
 
@@ -8,24 +8,31 @@ Everything runs locally on my laptop (Llama 3.2 3B via Ollama), so no log data l
 
 ```
 Splunk (homelab domain controller logs)
-   ↓  REST API search for failed logons (Event 4625)
+   ↓  REST API searches: failed logons (Event 4625), Kerberos tickets (Event 4769)
 Python rules (triage.py)
-   ↓  decide severity, MITRE technique, key check, which actions apply
+   ↓  decide severity, MITRE technique, key check and recommended actions (playbooks)
 Local LLM (Llama 3.2 3B via Ollama)
-   ↓  explains what happened and writes the recommended actions
+   ↓  writes a 1-2 sentence plain-English summary
 Discord
       color-coded alert on my phone: 🔴 High, 🟠 Medium, 🟢 Low
 ```
 
 ## Design: code decides, AI explains
 
-Testing on real logs showed the LLM is good at explaining but unreliable at following strict rules. It invented MITRE IDs, overrated severity and recommended unsafe actions. So the work is split:
+Testing on real logs showed the LLM is good at explaining but unreliable at following strict rules. It invented MITRE IDs, overrated severity, mixed up attacker and victim, and recommended unsafe or useless actions (like a network capture for ::1). So every decision someone acts on is made by code:
 
 | Job | Done by | Why |
 |---|---|---|
-| Severity, MITRE technique, key check, local vs remote actions | **Python rules** | Must be correct and consistent every time |
-| Plain-English explanation and recommended steps | **LLM** | Language is what it is good at |
+| Severity, MITRE technique, key check, recommended actions (playbooks) | **Python rules** | Must be correct and consistent every time |
+| Plain-English summary for a non-technical reader | **LLM** | Language is what it is good at |
 | Disabling accounts, isolating a domain controller | **A human** | Risky actions always need approval |
+
+## Detections
+
+| Detection | Event | Rule | MITRE |
+|---|---|---|---|
+| Failed logons | 4625 | Local vs remote source, admin target, failures per minute, logon type (screen unlock = likely typo) | T1110 Brute Force |
+| Kerberoasting | 4769 | Weak RC4 tickets (0x17/0x18) requested for service accounts; computer accounts and krbtgt ignored; 3+ services = High | T1558.003 Kerberoasting |
 
 ## Run it
 
@@ -41,7 +48,7 @@ Offline demo with the sample alerts in `alerts.json`:
 python triage.py
 ```
 
-Live from Splunk (asks for your Splunk username and password at runtime; nothing is saved):
+Live from Splunk (asks for your Splunk username and password at runtime; nothing is saved). Runs every detection and prints how much it reviewed, for example `Kerberoasting: reviewed 51 ticket request(s), 0 suspicious.`:
 
 ```
 python triage.py --splunk
@@ -49,20 +56,20 @@ python triage.py --splunk
 
 Discord alerts (optional): put your Discord webhook URL in a file called `webhook.txt` in the same folder. This file is in `.gitignore` and must never be committed.
 
-`alerts.json` contains two real alerts from my homelab and one alert labeled **SIMULATED** (an external brute force) to show what a High looks like.
+`alerts.json` contains two real alerts from my homelab and two alerts labeled **SIMULATED** (an external brute force and a Kerberoasting attempt) to show what a High looks like.
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `triage.py` | The pipeline: Splunk pull, rules, LLM call, Discord alert |
+| `triage.py` | The pipeline: Splunk searches, detections and playbooks, LLM summary, Discord alert |
 | `alerts.json` | Sample alerts for offline runs |
 | `Modelfile.txt` | Current model instructions (v3) |
 | `Modelfile-v1.txt`, `Modelfile-v2.txt` | Earlier versions, kept to show how the prompts evolved |
 
 ## Limitations
 
-- Only one detection so far: failed logons (Event 4625).
+- Two detections so far: failed logons (Event 4625) and Kerberoasting (Event 4769). The Kerberoasting rule has only been tested on simulated attack data; my real logs contain no RC4 tickets.
 - The homelab data is from August 2026 and comes from a single domain controller.
 - The LLM is small (3B parameters) and still writes imperfect explanations. A human should review every report.
 - Splunk certificate checks are disabled because the homelab uses a self-signed certificate. Do not do this against production systems.
@@ -97,3 +104,14 @@ Discord alerts (optional): put your Discord webhook URL in a file called `webhoo
 **Learned:** Every time the LLM was allowed to make a rule-based decision, it eventually got it wrong. It overruled the code's severity, used T1070 again, and mixed up local and remote advice (suggesting a firewall block for 127.0.0.1). Moving severity, MITRE, the key check and the choice of action rules into code fixed all three alerts. The LLM now only explains, and the reports are consistent.
 
 **Next:** More detections (new admin accounts, group changes, Kerberoasting, log clearing) and a labeled test set to measure accuracy.
+
+### Day 4 (Dec 30, 2026)
+**Did:** Started v0.2 by adding a second detection: Kerberoasting (MITRE T1558.003). The script now runs a Splunk search for Kerberos service ticket requests (Event 4769) and flags weak RC4 tickets requested for service accounts. Restructured `triage.py` so each detection has its own rules but shares the AI, Discord and report code, which makes the next detection much faster to add.
+
+**Learned:** My real logs had 51 ticket requests, all modern AES (0x12) and all for the domain controller itself, so the tool correctly reported 0 suspicious. A detection that stays quiet on normal data matters as much as one that fires on attacks. To prove it fires, I tested it on a labeled simulated attack, where it rated the attempt High. The LLM kept slipping on recommended actions (it suggested a network capture for ::1 and got attacker and victim backwards), so I moved the actions into code playbooks too. The LLM now only writes a short plain-English summary.
+
+The Kerberoasting alert in Discord (from the labeled simulated test case):
+
+![Kerberoasting alert in Discord](day4-kerberoasting-alert.png)
+
+**Next:** Detect admin-group reconnaissance (Event 4799) and suspicious processes (Event 4688), then build a labeled test set to measure accuracy.

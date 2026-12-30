@@ -1,5 +1,6 @@
-# triage.py - AI SOC Analyst v0.1
-# Reads alerts, decides the facts with rules (code), then asks the local AI to explain.
+# triage.py - AI SOC Analyst v0.2
+# Pulls alerts, decides the facts AND the actions with rules (code), then asks the local AI to explain in plain English.
+# Detections: failed logons (Event 4625) and Kerberoasting (Event 4769).
 
 import base64
 import getpass
@@ -13,39 +14,50 @@ from datetime import datetime
 
 # --- Splunk connection (your homelab VM) ---
 SPLUNK_URL = "https://192.168.68.113:8089/services/search/jobs/export"
-SPLUNK_SEARCH = """search index=* EventCode=4625
+
+FAILED_LOGON_SEARCH = """search index=* EventCode=4625
 | eval target_user=coalesce(mvindex(Account_Name,1), Account_Name)
 | stats count min(_time) as first max(_time) as last by host, target_user, Source_Network_Address, Logon_Type, Failure_Reason
 | eval first_seen=strftime(first,"%m/%d/%Y %H:%M"), last_seen=strftime(last,"%m/%d/%Y %H:%M")
 | table host target_user Source_Network_Address Logon_Type Failure_Reason count first_seen last_seen"""
 
-OLLAMA_URL = "http://localhost:11434/api/generate"   # Ollama's local web service
-MODEL = "soc-analyst"                                 # your custom model
+KERBEROS_SEARCH = """search index=* EventCode=4769
+| stats count min(_time) as first max(_time) as last by host, Account_Name, Service_Name, Ticket_Encryption_Type, Client_Address
+| eval first_seen=strftime(first,"%m/%d/%Y %H:%M"), last_seen=strftime(last,"%m/%d/%Y %H:%M")
+| table host Account_Name Service_Name Ticket_Encryption_Type Client_Address count first_seen last_seen"""
 
-# The AI's instructions live here now (this overrides the Modelfile, so no rebuild needed).
-SYSTEM_PROMPT = """You are a Tier 1 SOC analyst. Severity, MITRE and action guidance are decided by code. Never change them and never output severity or MITRE.
-Facts: 4624 = successful logon, 4625 = failed logon, 4672 = admin privileges assigned. The account in a 4625 is the TARGET.
-Answer with exactly these 2 sections and nothing else:
-WHAT HAPPENED: 1-2 plain English sentences. Someone tried to log in AS the target account; do not say the target did it.
-RECOMMENDED ACTIONS: 2-3 short steps that follow the ACTION GUIDANCE exactly. Do not add actions that the guidance forbids."""
+# --- Local AI (Ollama) ---
+OLLAMA_URL = "http://localhost:11434/api/generate"
+MODEL = "soc-analyst"
 
-LOCAL_ADDRESSES = ["::1", "127.0.0.1", "-", ""]
+# The AI's instructions live here (this overrides the Modelfile, so no rebuild needed).
+SYSTEM_PROMPT = """You are a SOC analyst explaining a security alert to a non-technical business owner.
+Severity, MITRE, the key check and the recommended actions are decided by code and shown separately. Do not repeat, change or add to them.
+Facts: 4624 = successful logon, 4625 = failed logon, 4769 = Kerberos service ticket requested. ::1 and 127.0.0.1 mean the machine itself, not a network address.
+For failed logons, someone tried to log in AS the target account; do not say the target did it.
+For Kerberoasting, the "account" is the one that REQUESTED the tickets (it may be controlled by an attacker). The tickets belong to the SERVICE ACCOUNTS, and it is the service accounts' passwords that are at risk of being cracked offline.
+Write ONLY 1-2 plain English sentences that explain what happened and why it matters. No headings, no lists, no recommendations."""
+
+# --- Rule settings ---
+LOCAL_ADDRESSES = ["::1", "127.0.0.1", "::ffff:127.0.0.1", "-", ""]
 ADMIN_ACCOUNTS = ["administrator", "admin"]
 LOGON_TYPES = {2: "at the keyboard", 3: "network", 7: "screen unlock", 10: "remote desktop (RDP)"}
+WEAK_KERBEROS_ENCRYPTION = ["0x17", "0x18"]   # RC4: old and easy to crack. 0x11/0x12 = AES (modern)
+KERBEROAST_HIGH_THRESHOLD = 3                 # RC4 tickets for this many services = High
+TIME_FORMAT = "%m/%d/%Y %H:%M"
 
 
-def decide_facts(alert):
-    """Rules decide severity and MITRE, so the AI can't get them wrong."""
+# ============================================================
+# Detection 1: failed logons (Event 4625)
+# ============================================================
+def decide_failed_logon(alert):
+    """Rules decide severity, MITRE, key check and actions for failed logons."""
     is_local = alert["source_ip"] in LOCAL_ADDRESSES
     is_admin = alert["target_user"].lower() in ADMIN_ACCOUNTS
-
-    # How long did the failures take, in minutes?
-    fmt = "%m/%d/%Y %H:%M"
-    start = datetime.strptime(alert["first_seen"], fmt)
-    end = datetime.strptime(alert["last_seen"], fmt)
+    start = datetime.strptime(alert["first_seen"], TIME_FORMAT)
+    end = datetime.strptime(alert["last_seen"], TIME_FORMAT)
     minutes = max((end - start).total_seconds() / 60, 1)
 
-    # MITRE: lots of failed logons = Brute Force
     if alert["logon_type"] == 7:
         mitre = "None (looks like user error)"
     elif alert["count"] >= 10:
@@ -53,7 +65,6 @@ def decide_facts(alert):
     else:
         mitre = "None (too few failures)"
 
-    # Severity rules
     if alert["logon_type"] == 7:
         severity, reason = "Low", "screen unlock failures, most likely the user mistyping"
     elif is_local and is_admin:
@@ -65,16 +76,27 @@ def decide_facts(alert):
     else:
         severity, reason = "Medium", "network failures spread over time"
 
-    # Code picks the action rule, so the AI can't mix up local and remote advice
-    if is_local:
-        guidance = ("Source is LOCAL (the machine itself). Do NOT suggest blocking any IP or firewall changes. "
-                    "Suggest finding out who was at the machine and whether it was authorized.")
+    # Playbook: code picks the exact actions for each situation
+    host, target, ip = alert["host"], alert["target_user"], alert["source_ip"]
+    window = f"{alert['first_seen']} and {alert['last_seen']}"
+    if alert["logon_type"] == 7:
+        actions = [
+            f"Confirm with '{target}' that they were the one unlocking the screen.",
+            "If they confirm, no further action is needed. If not, escalate to a human analyst.",
+        ]
+    elif is_local:
+        actions = [
+            f"Find out who was at {host} between {window} and whether it was authorized.",
+            f"Make sure '{target}' has a strong password and an account lockout policy is in place.",
+            "If the activity was not authorized, escalate to a human analyst before disabling any account.",
+        ]
     else:
-        guidance = (f"Source is a REMOTE IP ({alert['source_ip']}). Suggest blocking {alert['source_ip']} at the firewall "
-                    "and checking if login services (RDP, SMB) are exposed to the internet. "
-                    "Do NOT suggest checking who was at the machine.")
+        actions = [
+            f"Block {ip} at the firewall.",
+            f"Check whether login services (RDP, SMB) on {host} are exposed to the internet.",
+            "Turn on an account lockout policy and MFA for remote logins.",
+        ]
 
-    # The key check for failed logons is always the same: did they eventually get in?
     if alert["logon_type"] == 7:
         key_check = (f"Confirm with '{alert['target_user']}' that they were the one unlocking the screen. "
                      "A later successful logon is expected here and is not a compromise on its own.")
@@ -83,24 +105,132 @@ def decide_facts(alert):
                      "If one exists, treat it as a possible compromise and escalate.")
 
     return {
-        "key_check": key_check,
-        "action_guidance": guidance,
-        "location": "local (the machine itself)" if is_local else "network",
-        "logon_type": LOGON_TYPES.get(alert["logon_type"], "unknown"),
-        "duration_minutes": round(minutes),
-        "mitre": mitre,
+        "title": f"Failed logons on {alert['host']}",
         "severity": severity,
         "severity_reason": reason,
+        "mitre": mitre,
+        "key_check": key_check,
+        "actions": actions,
+        "details": [
+            ("Target", alert["target_user"]),
+            ("Source", f"{alert['source_ip']} ({'local, the machine itself' if is_local else 'network'})"),
+            ("Logon type", LOGON_TYPES.get(alert["logon_type"], "unknown")),
+            ("Count", f"{alert['count']} failures over {round(minutes)} min"),
+        ],
     }
+
+
+def failed_logon_alerts_from_splunk(rows):
+    """Turn Splunk rows into failed-logon alerts."""
+    alerts = []
+    for row in rows:
+        alerts.append({
+            "type": "failed_logon",
+            "host": row.get("host", "unknown"),
+            "event_id": 4625,
+            "target_user": row.get("target_user", "unknown"),
+            "source_ip": row.get("Source_Network_Address", "-"),
+            "logon_type": int(row.get("Logon_Type", 0)),
+            "failure_reason": row.get("Failure_Reason", "unknown"),
+            "count": int(row.get("count", 0)),
+            "first_seen": row["first_seen"],
+            "last_seen": row["last_seen"],
+        })
+    return alerts
+
+
+# ============================================================
+# Detection 2: Kerberoasting (Event 4769)
+# ============================================================
+def is_normal_service(service):
+    """Computer accounts (end with $) and krbtgt are normal ticket targets, not Kerberoasting targets."""
+    return service.endswith("$") or service.lower() == "krbtgt"
+
+
+def kerberoast_alerts_from_rows(rows):
+    """Group ticket requests by who asked and from where. Alert only on weak RC4 tickets for service accounts."""
+    groups = {}
+    for row in rows:
+        service = row.get("Service_Name", "")
+        encryption = row.get("Ticket_Encryption_Type", "").lower()
+        if is_normal_service(service) or encryption not in WEAK_KERBEROS_ENCRYPTION:
+            continue   # modern encryption or a normal target: not suspicious
+        key = (row.get("host", "unknown"), row.get("Account_Name", "unknown"), row.get("Client_Address", "-"))
+        group = groups.setdefault(key, {"services": set(), "tickets": 0, "first": [], "last": []})
+        group["services"].add(service)
+        group["tickets"] += int(row.get("count", 1))
+        group["first"].append(row["first_seen"])
+        group["last"].append(row["last_seen"])
+
+    alerts = []
+    for (host, account, client), group in groups.items():
+        alerts.append({
+            "type": "kerberoasting",
+            "host": host,
+            "event_id": 4769,
+            "account": account,
+            "client_ip": client,
+            "rc4_services": sorted(group["services"]),
+            "ticket_count": group["tickets"],
+            "first_seen": min(group["first"], key=lambda t: datetime.strptime(t, TIME_FORMAT)),
+            "last_seen": max(group["last"], key=lambda t: datetime.strptime(t, TIME_FORMAT)),
+        })
+    return alerts
+
+
+def decide_kerberoasting(alert):
+    """Rules decide severity, MITRE, key check and actions for Kerberoasting."""
+    services = alert["rc4_services"]
+    if len(services) >= KERBEROAST_HIGH_THRESHOLD:
+        severity = "High"
+        reason = f"weak RC4 tickets requested for {len(services)} different service accounts"
+    else:
+        severity = "Medium"
+        reason = f"weak RC4 ticket requested for {len(services)} service account(s)"
+
+    service_list = ", ".join(services)
+    return {
+        "title": f"Possible Kerberoasting on {alert['host']}",
+        "severity": severity,
+        "severity_reason": reason,
+        "mitre": "T1558.003 Kerberoasting",
+        "key_check": (f"Find out whether '{alert['account']}' had a legitimate reason to request tickets for "
+                      f"{service_list}, and check the machine at {alert['client_ip']} for attack tools."),
+        "actions": [
+            f"Reset the passwords of {service_list} to long random passwords (25+ characters).",
+            "Configure these service accounts to use AES encryption and turn off RC4.",
+            f"Investigate '{alert['account']}' and the machine {alert['client_ip']} for attack tools. Disabling the account needs human approval.",
+        ],
+        "details": [
+            ("Requested by", alert["account"]),
+            ("From", alert["client_ip"]),
+            ("Service accounts", service_list),
+            ("Tickets", f"{alert['ticket_count']} RC4 ticket(s)"),
+        ],
+    }
+
+
+# ============================================================
+# Shared: rules dispatcher, AI, Discord, Splunk
+# ============================================================
+DETECTIONS = {
+    "failed_logon": decide_failed_logon,
+    "kerberoasting": decide_kerberoasting,
+}
+
+
+def decide_facts(alert):
+    """Send each alert to the right detection's rules."""
+    return DETECTIONS[alert.get("type", "failed_logon")](alert)
 
 
 def ask_ai(alert, facts):
     """Send the alert + decided facts to the local AI and return its explanation."""
+    facts_for_ai = {k: v for k, v in facts.items() if k not in ("details", "actions")}
     prompt = (
         f"Alert: {json.dumps(alert)}\n"
-        f"Facts decided by rules (these are correct, do not change them): {json.dumps(facts)}\n"
-        "Answer with only: WHAT HAPPENED, RECOMMENDED ACTIONS. "
-        "Do not output severity or MITRE."
+        f"Facts decided by rules (these are correct, do not change them): {json.dumps(facts_for_ai)}\n"
+        "Write 1-2 plain English sentences explaining what happened and why it matters."
     )
     body = json.dumps({
         "model": MODEL,
@@ -133,20 +263,20 @@ def load_webhook():
 def build_discord_message(alert, facts, analysis):
     """Build a color-coded Discord message for one alert."""
     icon = SEVERITY_ICONS.get(facts["severity"], "⚪")
+    fields = [{"name": name, "value": str(value)[:1000], "inline": True} for name, value in facts["details"]]
+    fields += [
+        {"name": "MITRE", "value": facts["mitre"], "inline": True},
+        {"name": "Why this severity", "value": facts["severity_reason"], "inline": True},
+        {"name": "Key check", "value": facts["key_check"][:1000]},
+        {"name": "Recommended actions", "value": "\n".join(f"{i}. {a}" for i, a in enumerate(facts["actions"], 1))[:1000]},
+        {"name": "AI summary", "value": analysis[:1000]},
+    ]
     return {
         "username": "AI SOC Analyst",
         "embeds": [{
-            "title": f"{icon} {facts['severity'].upper()} | Event {alert['event_id']} on {alert['host']}",
+            "title": f"{icon} {facts['severity'].upper()} | {facts['title']} (Event {alert['event_id']})",
             "color": SEVERITY_COLORS.get(facts["severity"], 0x95A5A6),
-            "fields": [
-                {"name": "Target", "value": alert["target_user"], "inline": True},
-                {"name": "Source", "value": f"{alert['source_ip']} ({facts['location']})", "inline": True},
-                {"name": "Count", "value": f"{alert['count']} failures over {facts['duration_minutes']} min", "inline": True},
-                {"name": "MITRE", "value": facts["mitre"], "inline": True},
-                {"name": "Why this severity", "value": facts["severity_reason"], "inline": True},
-                {"name": "Key check", "value": facts["key_check"][:1000]},
-                {"name": "AI analysis", "value": analysis[:1000]},
-            ],
+            "fields": fields,
         }],
     }
 
@@ -156,7 +286,7 @@ def send_to_discord(webhook, message):
     request = urllib.request.Request(
         webhook,
         data=json.dumps(message).encode(),
-        headers={"Content-Type": "application/json", "User-Agent": "ai-soc-analyst/0.1"},
+        headers={"Content-Type": "application/json", "User-Agent": "ai-soc-analyst/0.2"},
     )
     try:
         urllib.request.urlopen(request, timeout=30)
@@ -166,33 +296,18 @@ def send_to_discord(webhook, message):
 
 
 def parse_splunk_export(text):
-    """Turn Splunk's export output (one JSON object per line) into our alert format."""
-    alerts = []
+    """Splunk's export output is one JSON object per line. Return the result rows."""
+    rows = []
     for line in text.splitlines():
-        if not line.strip():
-            continue
-        row = json.loads(line).get("result")
-        if not row:
-            continue
-        alerts.append({
-            "host": row.get("host", "unknown"),
-            "event_id": 4625,
-            "target_user": row.get("target_user", "unknown"),
-            "source_ip": row.get("Source_Network_Address", "-"),
-            "logon_type": int(row.get("Logon_Type", 0)),
-            "failure_reason": row.get("Failure_Reason", "unknown"),
-            "count": int(row.get("count", 0)),
-            "first_seen": row["first_seen"],
-            "last_seen": row["last_seen"],
-        })
-    return alerts
+        if line.strip():
+            row = json.loads(line).get("result")
+            if row:
+                rows.append(row)
+    return rows
 
 
-def fetch_from_splunk():
-    """Ask Splunk directly for failed-logon alerts, using its REST API (port 8089)."""
-    user = input("Splunk username: ")
-    password = getpass.getpass("Splunk password (hidden while typing): ")
-
+def run_splunk_search(search, user, password):
+    """Run one search on Splunk through its REST API (port 8089) and return the rows."""
     # Homelab Splunk uses a self-signed certificate, so skip certificate checks.
     # Fine for your own lab. Never do this against a real company's server.
     context = ssl.create_default_context()
@@ -200,15 +315,11 @@ def fetch_from_splunk():
     context.verify_mode = ssl.CERT_NONE
 
     data = urllib.parse.urlencode({
-        "search": SPLUNK_SEARCH,
-        "output_mode": "json",
-        "earliest_time": "0",      # all time
-        "latest_time": "now",
+        "search": search, "output_mode": "json", "earliest_time": "0", "latest_time": "now",
     }).encode()
     request = urllib.request.Request(SPLUNK_URL, data=data)
     token = base64.b64encode(f"{user}:{password}".encode()).decode()
     request.add_header("Authorization", f"Basic {token}")
-
     try:
         with urllib.request.urlopen(request, context=context, timeout=120) as response:
             return parse_splunk_export(response.read().decode())
@@ -220,10 +331,25 @@ def fetch_from_splunk():
         sys.exit(f"Can't reach Splunk ({error.reason}). Is the VM on and is port 8089 reachable?")
 
 
+def fetch_from_splunk():
+    """Run every detection's search on Splunk and return the alerts."""
+    user = input("Splunk username: ")
+    password = getpass.getpass("Splunk password (hidden while typing): ")
+
+    failed = failed_logon_alerts_from_splunk(run_splunk_search(FAILED_LOGON_SEARCH, user, password))
+    print(f"Failed logons: {len(failed)} alert(s).")
+
+    kerberos_rows = run_splunk_search(KERBEROS_SEARCH, user, password)
+    kerberoast = kerberoast_alerts_from_rows(kerberos_rows)
+    reviewed = sum(int(r.get("count", 1)) for r in kerberos_rows)
+    print(f"Kerberoasting: reviewed {reviewed} ticket request(s), {len(kerberoast)} suspicious.")
+
+    return failed + kerberoast
+
+
 def main():
     if "--splunk" in sys.argv:
         alerts = fetch_from_splunk()
-        print(f"Pulled {len(alerts)} alert(s) from Splunk.")
     else:
         with open("alerts.json") as f:
             alerts = json.load(f)
@@ -234,16 +360,20 @@ def main():
     for number, alert in enumerate(alerts, start=1):
         facts = decide_facts(alert)
         print("=" * 70)
-        print(f"ALERT {number}: Event {alert['event_id']} on {alert['host']} | target: {alert['target_user']} | from: {alert['source_ip']}")
-        print(f"SEVERITY: {facts['severity']} ({facts['severity_reason']})")
-        print(f"MITRE:    {facts['mitre']}")
-        print(f"WHERE:    {facts['location']}, logon type = {facts['logon_type']}")
-        print(f"COUNT:    {alert['count']} failures over {facts['duration_minutes']} minutes")
-        print(f"KEY CHECK: {facts['key_check']}")
+        print(f"ALERT {number}: {facts['title']} (Event {alert['event_id']})")
+        if alert.get("note"):
+            print(f"{'NOTE:':<18}{alert['note']}")
+        print(f"{'SEVERITY:':<18}{facts['severity']} ({facts['severity_reason']})")
+        print(f"{'MITRE:':<18}{facts['mitre']}")
+        for name, value in facts["details"]:
+            print(f"{name.upper() + ':':<18}{value}")
+        print(f"{'KEY CHECK:':<18}{facts['key_check']}")
+        print("RECOMMENDED ACTIONS:")
+        for i, action in enumerate(facts["actions"], 1):
+            print(f"  {i}. {action}")
         print("-" * 70)
-        print("AI ANALYSIS:")
-        analysis = ask_ai(alert, facts)
-        print(analysis)
+        analysis = ask_ai(alert, facts).strip()
+        print(f"AI SUMMARY: {analysis}")
         if webhook:
             print(f"[{send_to_discord(webhook, build_discord_message(alert, facts, analysis))}]")
     print("=" * 70)
