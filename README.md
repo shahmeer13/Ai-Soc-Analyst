@@ -110,4 +110,8 @@ Discord alerts (optional): put your Discord webhook URL in a file called `webhoo
 
 **Learned:** My real logs had 51 ticket requests, all modern AES (0x12) and all for the domain controller itself, so the tool correctly reported 0 suspicious. A detection that stays quiet on normal data matters as much as one that fires on attacks. To prove it fires, I tested it on a labeled simulated attack, where it rated the attempt High. The LLM kept slipping on recommended actions (it suggested a network capture for ::1 and got attacker and victim backwards), so I moved the actions into code playbooks too. The LLM now only writes a short plain-English summary.
 
+The Kerberoasting alert in Discord (from the labeled simulated test case):
+
+![Kerberoasting alert in Discord](day4-kerberoasting-alert.png)
+
 **Next:** Detect admin-group reconnaissance (Event 4799) and suspicious processes (Event 4688), then build a labeled test set to measure accuracy.
